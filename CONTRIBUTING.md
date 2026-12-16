@@ -46,6 +46,90 @@ To start the file watcher which will watch for changes and automatically compile
 
 	npm run watch
 
+If Query Monitor shows "Dependencies for Query Monitor need to be installed" then `vendor` is missing; run `composer install`. If the toolbar or panel is missing, or the page source contains `QM Assets Error`, then `assets/build` is missing; run the build above.
+
+## Developing on Windows
+
+### Building the assets
+
+`npm run build` fails on Windows during its `build-schemas` step with a `ResolverError` about a path such as `node_modules\@bcherny\json-schema-ref-parser\C:\...\src\schemas\callback.json`. The schema generator can't resolve Windows paths.
+
+The files that `build-schemas` generates (`output/data-types.ts` and `data/*.php`) are committed, so if you haven't changed `src/schema.json` or `src/schemas/` you can skip that step and run Vite directly:
+
+	npx vite build
+
+To start the file watcher:
+
+	npx vite
+
+If you have changed the schemas, run `build-schemas` in a Linux container instead (see below), then run `npx vite build`.
+
+### Using Podman instead of Composer, Node, or Docker Desktop
+
+If you use [Podman](https://podman.io/), you can run the tools in containers instead of installing them. These examples are for PowerShell, run from the plugin directory, with the Podman machine running (`podman machine start`).
+
+Install the PHP dependencies with the official Composer image:
+
+	podman run --rm -it -v "${PWD}:/app" -w /app docker.io/library/composer:2 install
+
+Any other Composer command works the same way, for example `composer test:phpcs`:
+
+	podman run --rm -it -v "${PWD}:/app" -w /app docker.io/library/composer:2 test:phpcs
+
+Generate the data types with the Node version from `.nvmrc`:
+
+	podman run --rm -it -v "${PWD}:/app" -w /app docker.io/library/node:24 npm run build-schemas
+
+The container writes LF line endings. With `core.autocrlf=true`, unchanged generated files then show as modified in `git status`. Check with `git diff --ignore-cr-at-eol`, and restore unchanged ones with `git checkout -- data output/data-types.ts`.
+
+The test containers are defined in `docker-compose.yml`, which `composer test:start` and `composer test:stop` start and stop with `docker compose`. With Podman, run the equivalent `podman compose` commands, which need the same environment variables:
+
+	$env:PLUGIN_SLUG = 'query-monitor'
+	$env:COMPOSE_PROJECT_NAME = 'query-monitor-local'
+	podman compose up --quiet-pull -d
+
+To stop them:
+
+	podman compose down
+
+The integration and acceptance test scripts call `docker compose` directly, so running them with Podman requires `docker` to be available on your `PATH`, for example through Podman Desktop's Docker compatibility.
+
+## Building an Installable Zip
+
+A git checkout can't be copied to a server as it is: it contains the development dependencies, and it lacks the built assets and the production autoloader. To build a zip that installs like the one from WordPress.org:
+
+1. Commit your changes. Only committed files are packaged.
+2. Build the assets (on Windows, see [Developing on Windows](#developing-on-windows) above):
+
+       npm run build
+
+3. Export the plugin files into a temporary folder, add the built assets, generate the autoloader without the development dependencies, and zip the result into `dist/query-monitor.zip`:
+
+       rm -rf /tmp/qm-release && mkdir -p /tmp/qm-release/query-monitor dist
+       git archive HEAD | tar -x -C /tmp/qm-release/query-monitor
+       cp -r assets/build /tmp/qm-release/query-monitor/assets/
+       composer dump-autoload --no-dev --classmap-authoritative --working-dir=/tmp/qm-release/query-monitor
+       rm -f dist/query-monitor.zip && (cd /tmp/qm-release && zip -r - query-monitor) > dist/query-monitor.zip
+
+`git archive` leaves out the files marked `export-ignore` in `.gitattributes`, such as the tests, docs, and TypeScript sources. Query Monitor has no runtime dependencies, so `vendor` only contains Composer's class autoloader. The `dist` folder is ignored by git. The plugin files are staged outside the repo so that the coding standards checks don't pick up the copies.
+
+On Windows, in PowerShell with Podman running Composer:
+
+	$out = "$env:TEMP\qm-release"
+	Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+	New-Item -ItemType Directory -Force "$out\query-monitor", dist | Out-Null
+	git archive -o "$out\query-monitor.tar" HEAD
+	tar.exe -x -f "$out\query-monitor.tar" -C "$out\query-monitor"
+	Copy-Item -Recurse assets\build "$out\query-monitor\assets\"
+	podman run --rm -v "$out\query-monitor:/app" -w /app docker.io/library/composer:2 dump-autoload --no-dev --classmap-authoritative
+	tar.exe -a -c -f "$PWD\dist\query-monitor.zip" -C $out query-monitor
+
+Use `tar.exe` to create the zip. `Compress-Archive` and Explorer's "Send to > Compressed (zipped) folder" store paths with backslashes, which break when the zip is extracted on a Linux server.
+
+To install the zip, upload it in the WordPress admin under Plugins > Add New Plugin > Upload Plugin and choose to replace the current version, or extract it into `wp-content/plugins`. Rebuild the zip after every change, as the autoloader's class map is generated from the files at build time.
+
+If you deploy a fork, add `Update URI: false` to the plugin header in `query-monitor.php`. Otherwise WordPress offers the next WordPress.org release as an update, which replaces your version.
+
 ## Data Type Generation
 
 Query Monitor uses JSON Schema to define the structure of data passed between PHP collectors and React output panels. This ensures type safety across both languages.
